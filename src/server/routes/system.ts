@@ -1,0 +1,89 @@
+import type { IntervalHistogram } from "node:perf_hooks";
+import type { FastifyInstance } from "fastify";
+import { publicLatexAiConfig, updateLatexAiConfig, type Config, type LatexAiProvider } from "../config.js";
+import type { DatabaseConnection } from "../db.js";
+import { requireAdmin } from "../auth.js";
+import { apiError } from "../http.js";
+import { maxCollaborativeFileBytes } from "../collaboration.js";
+import type { CollaborationService } from "../collaboration.js";
+import type { CompileQueue } from "../compiler.js";
+import type { LatexCompletionService } from "../latexCompletion.js";
+import type { MetricRegistry } from "../metrics.js";
+import type { ProjectOutlineService } from "../projectOutline.js";
+import { MAX_CITATION_BIBTEX_BYTES } from "../limits.js";
+import { MIN_PASSWORD_LENGTH } from "../security.js";
+
+interface SystemRouteContext {
+  config: Config;
+  db: DatabaseConnection;
+  queue: CompileQueue;
+  collaboration: CollaborationService;
+  latexCompletions: LatexCompletionService;
+  projectOutlines: ProjectOutlineService;
+  metrics: MetricRegistry;
+  eventLoopDelay: IntervalHistogram;
+}
+
+/** Register routes that describe the running server or its live connections. */
+export function registerSystemRoutes(app: FastifyInstance, context: SystemRouteContext): void {
+  const { config, db, queue, collaboration, latexCompletions, projectOutlines, metrics, eventLoopDelay } = context;
+
+  app.get("/api/config", async () => ({
+    siteName: config.siteName,
+    adminEmail: config.adminEmail,
+    basePath: config.basePath,
+    minPasswordLength: MIN_PASSWORD_LENGTH,
+    maxCitationBibtexBytes: MAX_CITATION_BIBTEX_BYTES,
+    maxUploadSizeMB: Math.floor(config.maxUploadBytes / 1024 / 1024),
+    maxCollaborativeFileSizeMB: Math.floor(maxCollaborativeFileBytes(config) / 1024 / 1024),
+    allowedEngines: config.allowedEngines,
+    allowProjectLatexmkrc: config.allowProjectLatexmkrc
+  }));
+
+  app.get("/api/admin/latex-ai/config", async (request, reply) => {
+    if (!requireAdmin(request, reply, db)) return;
+    return publicLatexAiConfig(config);
+  });
+
+  app.put("/api/admin/latex-ai/config", async (request, reply) => {
+    if (!requireAdmin(request, reply, db)) return;
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const provider = body.provider === undefined
+      ? config.latexAiProvider
+      : body.provider === "codex" || body.provider === "responses" ? body.provider : null;
+    const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl : "";
+    const model = typeof body.model === "string" ? body.model : "";
+    const timeoutSeconds = typeof body.timeoutSeconds === "number" ? body.timeoutSeconds : Number(body.timeoutSeconds);
+    const codexCommand = typeof body.codexCommand === "string" ? body.codexCommand : "codex";
+    const apiKey = body.apiKey === undefined ? undefined : typeof body.apiKey === "string" ? body.apiKey : "";
+    const clearApiKey = body.clearApiKey === true;
+    if (!provider) return apiError(reply, 400, "REQUEST_INVALID");
+    try {
+      return updateLatexAiConfig(config, { provider: provider as LatexAiProvider, baseUrl, model, timeoutSeconds, codexCommand, apiKey, clearApiKey });
+    } catch (error) {
+      request.log.warn({ err: error }, "Invalid LaTeX AI configuration update");
+      return apiError(reply, 400, "REQUEST_INVALID");
+    }
+  });
+
+  app.get("/api/health", async () => ({ ok: true, pid: process.pid, latexmk: config.latexmk }));
+
+  app.get("/api/health/metrics", async (request, reply) => {
+    if (!requireAdmin(request, reply, db)) return;
+    const memory = process.memoryUsage();
+    return {
+      uptimeSeconds: Math.round(process.uptime()),
+      memory: { rssBytes: memory.rss, heapUsedBytes: memory.heapUsed, heapTotalBytes: memory.heapTotal },
+      eventLoopDelay: {
+        p50Ms: Math.round(eventLoopDelay.percentile(50) / 100_000) / 10,
+        p95Ms: Math.round(eventLoopDelay.percentile(95) / 100_000) / 10,
+        maxMs: Math.round(eventLoopDelay.max / 100_000) / 10
+      },
+      compileQueue: queue.stats(),
+      collaboration: collaboration.stats(),
+      caches: { completions: latexCompletions.stats(), outlines: projectOutlines.stats() },
+      durationsMs: metrics.summaries()
+    };
+  });
+
+}

@@ -1,0 +1,479 @@
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type WheelEvent } from "react";
+import { useTranslation } from "react-i18next";
+import { getDocument, GlobalWorkerOptions, PDFWorker, type PDFDocumentLoadingTask, type PageViewport, type PDFDocumentProxy, type RenderTask } from "pdfjs-dist";
+import { LoaderCircle, Maximize2, Minus, Plus } from "lucide-react";
+import { appPath } from "./basePath";
+import type { PdfSyncBox, PdfSyncLocation } from "../shared/pdfSync";
+import { sentenceHighlightBoxes } from "./pdfSentenceHighlight";
+import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+
+GlobalWorkerOptions.workerSrc = workerUrl;
+const sharedPdfWorker = new PDFWorker();
+const MAX_RETAINED_PDF_DOCUMENTS = 2;
+export type PdfLoadingMode = "full" | "range";
+
+interface CachedPdfDocument {
+  task: PDFDocumentLoadingTask;
+  promise: Promise<PDFDocumentProxy>;
+  consumers: number;
+  settled: boolean;
+  lastUsed: number;
+}
+
+const cachedPdfDocuments = new Map<string, CachedPdfDocument>();
+
+/** Initialize the worker without fetching a project PDF. */
+export async function preloadPdfRuntime(): Promise<void> {
+  await sharedPdfWorker.promise;
+}
+
+function pdfDocument(url: string, loadingMode: PdfLoadingMode): CachedPdfDocument {
+  const cacheKey = `${loadingMode}:${url}`;
+  const cached = cachedPdfDocuments.get(cacheKey);
+  if (cached) {
+    cached.lastUsed = Date.now();
+    return cached;
+  }
+  // Small academic PDFs use one cache-friendly 200 response. Large PDFs let
+  // PDF.js request byte ranges so the first pages can render without waiting
+  // for the complete document. The server chooses the mode from the effective
+  // deployment configuration and immutable artifact size.
+  const task = getDocument({
+    url,
+    worker: sharedPdfWorker,
+    disableRange: loadingMode === "full",
+    // XeLaTeX CJK PDFs use Type0 fonts whose character maps are resolved by
+    // PDF.js separately from the embedded font data.
+    cMapUrl: appPath("/pdfjs/cmaps/"),
+    cMapPacked: true,
+    standardFontDataUrl: appPath("/pdfjs/standard_fonts/")
+  });
+  const entry: CachedPdfDocument = {
+    task,
+    promise: task.promise,
+    consumers: 0,
+    settled: false,
+    lastUsed: Date.now()
+  };
+  cachedPdfDocuments.set(cacheKey, entry);
+  void entry.promise.then(() => {
+    entry.settled = true;
+    prunePdfDocuments();
+  }, () => {
+    entry.settled = true;
+    if (cachedPdfDocuments.get(cacheKey) === entry) cachedPdfDocuments.delete(cacheKey);
+  });
+  return entry;
+}
+
+function prunePdfDocuments(): void {
+  if (cachedPdfDocuments.size <= MAX_RETAINED_PDF_DOCUMENTS) return;
+  const candidates = [...cachedPdfDocuments.entries()]
+    .filter(([, entry]) => entry.consumers === 0 && entry.settled)
+    .sort((left, right) => left[1].lastUsed - right[1].lastUsed);
+  while (cachedPdfDocuments.size > MAX_RETAINED_PDF_DOCUMENTS && candidates.length) {
+    const [url, entry] = candidates.shift()!;
+    if (cachedPdfDocuments.get(url) !== entry) continue;
+    cachedPdfDocuments.delete(url);
+    void entry.task.destroy();
+  }
+}
+
+/** Begin fetching and parsing an immutable retained PDF before the viewer mounts. */
+export function preloadPdf(url: string, loadingMode: PdfLoadingMode): void {
+  if (!url) return;
+  const entry = pdfDocument(url, loadingMode);
+  void entry.promise.catch(() => undefined);
+}
+
+function acquirePdfDocument(url: string, loadingMode: PdfLoadingMode): { promise: Promise<PDFDocumentProxy>; release: () => void } {
+  const entry = pdfDocument(url, loadingMode);
+  entry.consumers += 1;
+  entry.lastUsed = Date.now();
+  let released = false;
+  return {
+    promise: entry.promise,
+    release: () => {
+      if (released) return;
+      released = true;
+      entry.consumers = Math.max(0, entry.consumers - 1);
+      entry.lastUsed = Date.now();
+      prunePdfDocuments();
+    }
+  };
+}
+
+export interface PdfTarget extends Omit<PdfSyncLocation, "width" | "height" | "box"> {
+  box?: PdfSyncLocation["box"];
+  nonce: number;
+}
+
+type PdfAnnotation = {
+  subtype?: string;
+  rect?: number[];
+  url?: string | null;
+  unsafeUrl?: string | null;
+  dest?: unknown;
+  title?: string | null;
+};
+
+export function PdfPreview({ url, loadingMode, target, compiling = false, onViewportLocation, onDoubleClickLocation }: {
+  url: string;
+  loadingMode: PdfLoadingMode;
+  target: PdfTarget | null;
+  compiling?: boolean;
+  onViewportLocation: (page: number, x: number, y: number) => void;
+  onDoubleClickLocation?: (page: number, x: number, y: number) => void;
+}) {
+  const { t } = useTranslation();
+  const root = useRef<HTMLDivElement>(null);
+  const [document, setDocument] = useState<PDFDocumentProxy | null>(null);
+  const [width, setWidth] = useState(0);
+  const [zoom, setZoom] = useState(100);
+  const [error, setError] = useState("");
+  const [highlight, setHighlight] = useState<{
+    document: PDFDocumentProxy; nonce: number; boxes: PdfSyncBox[]; visible: boolean; fading: boolean;
+  } | null>(null);
+  const highlightRef = useRef(highlight);
+  highlightRef.current = highlight;
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const readyHighlightPages = useRef(new Set<number>());
+  const pageElements = useRef(new Map<number, HTMLElement>());
+  const viewportFrame = useRef<number | null>(null);
+  const onViewportLocationRef = useRef(onViewportLocation);
+  onViewportLocationRef.current = onViewportLocation;
+
+  const registerPageElement = useCallback((pageNumber: number, element: HTMLElement | null) => {
+    if (element) pageElements.current.set(pageNumber, element);
+    else pageElements.current.delete(pageNumber);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (highlightTimer.current !== null) clearTimeout(highlightTimer.current);
+    highlightTimer.current = null;
+    readyHighlightPages.current.clear();
+    setHighlight(null);
+    if (document && target) {
+      const candidates = target.boxes?.length ? target.boxes : [{ page: target.page,
+        ...(target.box ?? { left: target.x - 12, top: target.y - 12, width: 24, height: 16 }) }];
+      void sentenceHighlightBoxes(document, candidates, target.sentence).catch(() => candidates).then((boxes) => {
+        if (!cancelled) setHighlight({ document, nonce: target.nonce, boxes, visible: true, fading: false });
+      });
+    }
+    return () => {
+      cancelled = true;
+      if (highlightTimer.current !== null) clearTimeout(highlightTimer.current);
+      highlightTimer.current = null;
+    };
+  }, [document, target]);
+
+  const onHighlightReady = useCallback((nonce: number, page: number) => {
+    const current = highlightRef.current;
+    if (!current || current.nonce !== nonce || !current.visible || highlightTimer.current !== null) return;
+    readyHighlightPages.current.add(page);
+    if (current.boxes.some((box) => !readyHighlightPages.current.has(box.page))) return;
+    // Start only after the highlighted pages have painted. Resizing and
+    // zooming do not restart the timer; a new click (nonce) does.
+    highlightTimer.current = setTimeout(() => {
+      setHighlight((value) => value?.nonce === nonce ? { ...value, fading: true } : value);
+      // Keep the boxes mounted for the 350 ms CSS opacity transition.
+      highlightTimer.current = setTimeout(() => {
+        setHighlight((value) => value?.nonce === nonce ? { ...value, visible: false } : value);
+      }, 350);
+    }, 2650);
+  }, []);
+
+  const navigateToDestination = async (destinationValue: unknown) => {
+    if (!document || destinationValue == null) return;
+    let destination: unknown = destinationValue;
+    if (typeof destinationValue === "string") {
+      destination = await document.getDestination(destinationValue).catch(() => null);
+    }
+    if (!Array.isArray(destination) || destination.length === 0) return;
+    const pageReference = destination[0];
+    let pageIndex: number | null = null;
+    if (typeof pageReference === "number" && Number.isInteger(pageReference)) {
+      pageIndex = pageReference;
+    } else if (pageReference != null) {
+      try {
+        pageIndex = await document.getPageIndex(pageReference as Parameters<PDFDocumentProxy["getPageIndex"]>[0]);
+      } catch {
+        return;
+      }
+    }
+    if (pageIndex == null || pageIndex < 0 || pageIndex >= document.numPages) return;
+    pageElements.current.get(pageIndex + 1)?.scrollIntoView({ behavior: "smooth", block: "start", inline: "nearest" });
+  };
+
+  const measureViewport = useCallback(() => {
+    viewportFrame.current = null;
+    const viewer = root.current;
+    if (!viewer) return;
+    const viewerBounds = viewer.getBoundingClientRect();
+    const centerX = viewerBounds.left + viewerBounds.width / 2;
+    const centerY = viewerBounds.top + viewerBounds.height / 2;
+    const pages = [...viewer.querySelectorAll<HTMLElement>(".pdf-page")];
+    const page = pages.find((candidate) => {
+      const bounds = candidate.getBoundingClientRect();
+      return centerY >= bounds.top && centerY <= bounds.bottom;
+    }) ?? pages.reduce<HTMLElement | null>((closest, candidate) => {
+      if (!closest) return candidate;
+      const distance = Math.abs(candidate.getBoundingClientRect().top - centerY);
+      const closestDistance = Math.abs(closest.getBoundingClientRect().top - centerY);
+      return distance < closestDistance ? candidate : closest;
+    }, null);
+    if (!page) return;
+    const bounds = page.getBoundingClientRect();
+    const scale = Number(page.dataset.scale) || 1;
+    const pageNumber = Number(page.dataset.page);
+    const x = Math.max(0, Math.min(bounds.width, centerX - bounds.left)) / scale;
+    const y = Math.max(0, Math.min(bounds.height, centerY - bounds.top)) / scale;
+    if (pageNumber) onViewportLocationRef.current(pageNumber, x, y);
+  }, []);
+
+  const reportViewport = useCallback(() => {
+    if (viewportFrame.current !== null) return;
+    viewportFrame.current = window.requestAnimationFrame(measureViewport);
+  }, [measureViewport]);
+
+  useEffect(() => () => {
+    if (viewportFrame.current !== null) window.cancelAnimationFrame(viewportFrame.current);
+    viewportFrame.current = null;
+  }, []);
+
+  useEffect(() => {
+    const element = root.current;
+    if (!element) return;
+    const update = () => setWidth(element.clientWidth);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    setDocument(null); setError("");
+    const cached = acquirePdfDocument(url, loadingMode);
+    void cached.promise.then((loaded) => {
+      if (!cancelled) setDocument(loaded);
+    }).catch(() => { if (!cancelled) setError(t("editor.pdfLoadFailed")); });
+    return () => {
+      cancelled = true;
+      cached.release();
+    };
+  }, [url, loadingMode]);
+
+  useEffect(() => {
+    if (zoom > 100 || !root.current) return;
+    // Returning from a magnified view leaves the old, wide canvas mounted
+    // while PDF.js renders the fitted page. Reset the horizontal origin now so
+    // that the fitted result can never reopen with its left side off-screen.
+    root.current.scrollLeft = 0;
+  }, [zoom, width, document]);
+
+  const changeZoom = (difference: number) => setZoom((current) => Math.min(200, Math.max(50, current + difference)));
+  const fitWidth = () => {
+    if (root.current) root.current.scrollLeft = 0;
+    setZoom(100);
+  };
+  const scrollHorizontally = (event: WheelEvent<HTMLDivElement>) => {
+    if (!event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+    event.preventDefault();
+    event.currentTarget.scrollLeft += event.deltaY;
+    reportViewport();
+  };
+  const activeHighlight = highlight?.document === document && highlight.nonce === target?.nonce && highlight.visible ? highlight : null;
+  return <div className="pdf-viewer">
+    <div className="pdf-toolbar" role="toolbar" aria-label={t("editor.pdfZoomControls")}>
+      <button disabled={zoom <= 50} title={t("editor.pdfZoomOut")} aria-label={t("editor.pdfZoomOut")} onClick={() => changeZoom(-10)}><Minus size={14} /></button>
+      <span className="pdf-zoom-value" aria-live="polite">{zoom}%</span>
+      <button disabled={zoom >= 200} title={t("editor.pdfZoomIn")} aria-label={t("editor.pdfZoomIn")} onClick={() => changeZoom(10)}><Plus size={14} /></button>
+      <button className="pdf-fit-width" title={t("editor.pdfFitWidth")} onClick={fitWidth}><Maximize2 size={13} />{t("editor.pdfFitWidth")}</button>
+    </div>
+    {compiling && <div className="pdf-compiling-overlay" role="status" aria-live="polite"><LoaderCircle className="spin" size={20} /><span>{t("editor.compiling")}</span></div>}
+    <div className="pdf-document" ref={root} onScroll={reportViewport} onWheel={scrollHorizontally}>
+      <div className="pdf-pages" style={{ width: `${Math.max(1, width - 28) * Math.max(1, zoom / 100)}px` }}>
+        {!document && !error && <div className="pdf-loading" role="status" aria-live="polite">
+          <LoaderCircle className="spin" size={24} />
+          <span>{t("editor.loadingPdf")}</span>
+        </div>}
+        {error && <div className="preview-empty"><strong>{error}</strong></div>}
+        {document && width > 0 && Array.from({ length: document.numPages }, (_item, index) =>
+          <PdfPage key={index + 1} document={document} pageNumber={index + 1} availableWidth={width - 28} zoom={zoom / 100}
+            highlights={activeHighlight?.boxes.filter((box) => box.page === index + 1) ?? []}
+            highlightFading={activeHighlight?.fading ?? false}
+            highlightNonce={activeHighlight?.nonce ?? null} navigateToHighlight={activeHighlight?.boxes[0]?.page === index + 1}
+            onHighlightReady={onHighlightReady} onReady={reportViewport} onPageElement={registerPageElement}
+            onInternalLink={navigateToDestination} onDoubleClickLocation={onDoubleClickLocation} />)}
+      </div>
+    </div>
+  </div>;
+}
+
+function PdfPage({ document, pageNumber, availableWidth, zoom, highlights, highlightFading, highlightNonce, navigateToHighlight, onHighlightReady, onReady, onPageElement, onInternalLink, onDoubleClickLocation }: {
+  document: PDFDocumentProxy;
+  pageNumber: number;
+  availableWidth: number;
+  zoom: number;
+  highlights: PdfSyncBox[];
+  highlightFading: boolean;
+  highlightNonce: number | null;
+  navigateToHighlight: boolean;
+  onHighlightReady: (nonce: number, page: number) => void;
+  onReady: () => void;
+  onPageElement: (pageNumber: number, element: HTMLElement | null) => void;
+  onInternalLink: (destination: unknown) => void;
+  onDoubleClickLocation?: (page: number, x: number, y: number) => void;
+}) {
+  const figure = useRef<HTMLElement>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const marker = useRef<HTMLSpanElement>(null);
+  const [scale, setScale] = useState(1);
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  const [shouldRender, setShouldRender] = useState(pageNumber === 1);
+  const [rendered, setRendered] = useState(false);
+  const [viewport, setViewport] = useState<PageViewport | null>(null);
+  const [annotations, setAnnotations] = useState<PdfAnnotation[]>([]);
+
+  useEffect(() => {
+    const element = figure.current;
+    if (!element || shouldRender) return;
+    if (!("IntersectionObserver" in window)) {
+      setShouldRender(true);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      setShouldRender(true);
+      observer.disconnect();
+    }, { rootMargin: "900px 0px" });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [shouldRender]);
+
+  useEffect(() => {
+    if (highlights.length) setShouldRender(true);
+  }, [highlightNonce]);
+
+  useEffect(() => {
+    if (!shouldRender) return;
+    let cancelled = false;
+    let renderTask: RenderTask | null = null;
+    setRendered(false);
+    setViewport(null);
+    setAnnotations([]);
+    void document.getPage(pageNumber).then((page) => {
+      if (cancelled) return;
+      const base = page.getViewport({ scale: 1 });
+      const fitScale = availableWidth / base.width;
+      const nextScale = Math.min(3.3, Math.max(0.175, fitScale * zoom));
+      const viewport = page.getViewport({ scale: nextScale });
+      setScale(nextScale);
+      setSize({ width: viewport.width, height: viewport.height });
+      setViewport(viewport);
+      void page.getAnnotations({ intent: "display" }).then((items) => {
+        if (!cancelled) setAnnotations(items as PdfAnnotation[]);
+      }).catch(() => {
+        if (!cancelled) setAnnotations([]);
+      });
+      if (!canvas.current) return;
+      const outputScale = Math.max(1, window.devicePixelRatio || 1);
+      const renderViewport = page.getViewport({ scale: nextScale * outputScale });
+      canvas.current.width = Math.floor(renderViewport.width);
+      canvas.current.height = Math.floor(renderViewport.height);
+      renderTask = page.render({ canvas: canvas.current, viewport: renderViewport });
+      return renderTask.promise.then(() => {
+        if (cancelled) return;
+        setRendered(true);
+        window.requestAnimationFrame(onReady);
+      });
+    }).catch(() => undefined);
+    return () => {
+      cancelled = true;
+      renderTask?.cancel();
+    };
+  }, [document, pageNumber, availableWidth, zoom, shouldRender]);
+
+  useEffect(() => {
+    if (highlightNonce === null || !rendered || !marker.current) return;
+    const frame = window.requestAnimationFrame(() => {
+      if (navigateToHighlight) marker.current?.scrollIntoView({
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+        block: "center", inline: "nearest"
+      });
+      onHighlightReady(highlightNonce, pageNumber);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [highlightNonce, scale, rendered, navigateToHighlight, onHighlightReady, pageNumber]);
+
+  const handleDoubleClick = (event: MouseEvent<HTMLElement>) => {
+    if (!onDoubleClickLocation || !rendered || (event.target instanceof HTMLElement && event.target.closest("a"))) return;
+    const element = canvas.current;
+    if (!element) return;
+    const bounds = element.getBoundingClientRect();
+    if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) return;
+    const pageScale = scale || 1;
+    const x = Math.max(0, Math.min(bounds.width, event.clientX - bounds.left)) / pageScale;
+    const y = Math.max(0, Math.min(bounds.height, event.clientY - bounds.top)) / pageScale;
+    onDoubleClickLocation(pageNumber, x, y);
+  };
+
+  const estimatedWidth = Math.max(1, availableWidth * zoom);
+  const estimatedHeight = estimatedWidth * (792 / 612);
+  return <figure ref={(element) => { figure.current = element; onPageElement(pageNumber, element); }} onDoubleClick={handleDoubleClick} className={`pdf-page${rendered ? " rendered" : " loading"}`} data-page={pageNumber} data-scale={scale} style={{ width: `${size.width || estimatedWidth}px`, minHeight: `${size.height || estimatedHeight}px` }}>
+    <canvas ref={canvas} style={{ width: `${size.width || estimatedWidth}px`, height: `${size.height || estimatedHeight}px` }} />
+    {rendered && viewport && <PdfAnnotationLayer annotations={annotations} viewport={viewport} onInternalLink={onInternalLink} />}
+    {rendered && highlights.map((box, index) => {
+      const left = Math.max(0, box.left * scale - 2);
+      const top = Math.max(0, box.top * scale - 1);
+      return <span key={`${highlightNonce}:${index}`} ref={index === 0 ? marker : undefined} className={`pdf-sync-highlight${highlightFading ? " fading" : ""}`} aria-hidden="true" style={{
+        left, top,
+        width: Math.max(0, Math.min(size.width - left, box.width * scale + 4)),
+        height: Math.max(0, Math.min(size.height - top, box.height * scale + 2))
+      }} />;
+    })}
+    <figcaption>{pageNumber}</figcaption>
+  </figure>;
+}
+
+function PdfAnnotationLayer({ annotations, viewport, onInternalLink }: {
+  annotations: PdfAnnotation[];
+  viewport: PageViewport;
+  onInternalLink: (destination: unknown) => void;
+}) {
+  const { t } = useTranslation();
+  const linkLabel = t("editor.pdfLink");
+  return <div className="pdf-annotation-layer" aria-label={t("editor.pdfLinks")}>
+    {annotations.filter((annotation) => annotation.subtype === "Link" && Array.isArray(annotation.rect) && annotation.rect.length >= 4).map((annotation, index) => {
+      const [x1, y1] = viewport.convertToViewportPoint(annotation.rect![0], annotation.rect![1]);
+      const [x2, y2] = viewport.convertToViewportPoint(annotation.rect![2], annotation.rect![3]);
+      const rect = [x1, y1, x2, y2];
+      const left = Math.min(rect[0], rect[2]);
+      const top = Math.min(rect[1], rect[3]);
+      const width = Math.abs(rect[2] - rect[0]);
+      const height = Math.abs(rect[3] - rect[1]);
+      const title = typeof annotation.title === "string" ? annotation.title.trim() : "";
+      const unsafeUrl = typeof annotation.unsafeUrl === "string" ? annotation.unsafeUrl.trim() : "";
+      const safeUrl = typeof annotation.url === "string" ? annotation.url.trim() : "";
+      // pdf.js exposes both a sanitized URL and the original annotation URL.
+      // Validate both before putting either value in an href; trusting the
+      // sanitized field alone would make a future pdf.js regression turn into
+      // a javascript/data URL injection in the preview.
+      const href = isAllowedExternalUrl(safeUrl)
+        ? safeUrl
+        : (isAllowedExternalUrl(unsafeUrl) ? unsafeUrl : "");
+      const destination = annotation.dest;
+      if (!href && destination == null) return null;
+      const external = Boolean(href);
+      return <a key={`${index}-${left}-${top}`} className="pdf-annotation-link" href={href || "#"} target={external ? "_blank" : undefined} rel={external ? "noreferrer" : undefined}
+        title={title || (external ? href : linkLabel)} aria-label={title || (external ? href : linkLabel)}
+        style={{ left, top, width, height }} onClick={external ? undefined : (event) => { event.preventDefault(); onInternalLink(destination); }} />;
+    })}
+  </div>;
+}
+
+function isAllowedExternalUrl(value: string): boolean {
+  return /^(?:https?|mailto|ftp):/i.test(value);
+}

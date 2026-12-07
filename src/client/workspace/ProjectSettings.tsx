@@ -1,0 +1,276 @@
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { useTranslation } from "react-i18next";
+import { AlertCircle, AlignLeft, BookOpen, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Languages, LoaderCircle, PanelsTopLeft, RefreshCw, Save, Settings, Sigma, Sparkles, SpellCheck2, Type, WrapText, X } from "lucide-react";
+import { api } from "../api";
+import { texFmtToolStatus, type ClientToolRuntimeState } from "../clientToolStatus";
+import { editorChineseFonts, editorFonts, type EditorPreferences } from "../editorPreferences";
+import { errorMessage } from "../errors";
+import { preloadTexFmt, reloadTexFmt } from "../latexFormatter";
+import type { FileEntry, Project, SiteConfig } from "../types";
+
+function BrowserToolStatus({ name, state, label, reloadLabel, onReload, compact = false }: {
+  name: string; state: ClientToolRuntimeState; label: string; reloadLabel: string; onReload: () => void; compact?: boolean;
+}) {
+  const icon = state.status === "loading"
+    ? <LoaderCircle className="spin" size={14} />
+    : state.status === "working"
+      ? <CheckCircle2 size={14} />
+      : <AlertCircle size={14} />;
+  const contents = <>
+    {icon}<strong>{name}</strong><span>{label}</span>
+    {state.status === "error" && <button type="button" className="browser-tool-reload" title={reloadLabel} aria-label={reloadLabel} onClick={onReload}>
+      <RefreshCw size={12} />{reloadLabel}
+    </button>}
+  </>;
+  if (compact) return <span className={`browser-tool-status compact ${state.status}`} role="status" aria-live="polite" aria-label={`${name}: ${label}`} title={state.error || undefined}>
+    {icon}<span>{label}</span>
+    {state.status === "error" && <button type="button" className="browser-tool-reload" title={reloadLabel} aria-label={reloadLabel} onClick={onReload}><RefreshCw size={12} /></button>}
+  </span>;
+  return <div className={`browser-tool-status ${state.status}`} title={state.error || undefined}>{contents}</div>;
+}
+
+export function ProjectSettings({ onClose, project, projectId, site, files, dictionaryWords, onDictionaryChange, editorPreferences, onEditorPreferences, canManageLatexAi, spellCheckCount, spellCheckUniqueCount, spellCheckIndex, onSpellCheckNavigate, onProject }: {
+  onClose: () => void;
+  project: Project; projectId: string; site: SiteConfig; files: FileEntry[]; dictionaryWords: string[];
+  onDictionaryChange: (words: string[]) => void;
+  editorPreferences: EditorPreferences; onEditorPreferences: (preferences: EditorPreferences) => void;
+  canManageLatexAi: boolean;
+  spellCheckCount: number | null; spellCheckUniqueCount: number | null; spellCheckIndex: number;
+  onSpellCheckNavigate: (index: number) => void;
+  onProject: (project: Project) => void;
+}) {
+  const { t } = useTranslation();
+  const [engine, setEngine] = useState(project.engine);
+  const [rcText, setRcText] = useState("");
+  const [name, setName] = useState(project.name);
+  const [mainFile, setMainFile] = useState(project.mainFile);
+  const [mainFileOptions, setMainFileOptions] = useState<string[] | null>(null);
+  const [error, setError] = useState("");
+  const [dictionaryValue, setDictionaryValue] = useState("");
+  const [dictionaryError, setDictionaryError] = useState("");
+  const [settingsTab, setSettingsTab] = useState<"appearance" | "compiler" | "latexAi">("appearance");
+  const [latexAiProvider, setLatexAiProvider] = useState<"responses" | "codex">("responses");
+  const [appearancePreferences, setAppearancePreferences] = useState(editorPreferences);
+  const [latexAiBaseUrl, setLatexAiBaseUrl] = useState("");
+  const [latexAiModel, setLatexAiModel] = useState("");
+  const [latexAiCodexCommand, setLatexAiCodexCommand] = useState("codex");
+  const [latexAiTimeout, setLatexAiTimeout] = useState(120);
+  const [latexAiApiKey, setLatexAiApiKey] = useState("");
+  const [latexAiConfigured, setLatexAiConfigured] = useState(false);
+  const [latexAiApiKeyConfigured, setLatexAiApiKeyConfigured] = useState(false);
+  const [latexAiBusy, setLatexAiBusy] = useState(false);
+  const [latexAiNotice, setLatexAiNotice] = useState("");
+  const texFmtStatus = useSyncExternalStore(texFmtToolStatus.subscribe, texFmtToolStatus.getSnapshot, texFmtToolStatus.getSnapshot);
+  const canManage = project.permission === "owner";
+  const canEdit = project.permission !== "read";
+  const canManageDictionary = project.permission !== "read";
+  useEffect(() => setAppearancePreferences(editorPreferences), [editorPreferences]);
+  useEffect(() => {
+    // Opening settings eagerly initializes the browser formatter Worker.
+    void preloadTexFmt().catch(texFmtToolStatus.failed);
+  }, [projectId]);
+  const reloadTexFmtRuntime = () => {
+    void reloadTexFmt().catch(texFmtToolStatus.failed);
+  };
+  useEffect(() => {
+    if (!project.latexmkrc) return setRcText("");
+    void api<{ content: string }>(`/api/projects/${projectId}/file?path=${encodeURIComponent(project.latexmkrc)}`)
+      .then(({ content }) => setRcText(content)).catch((requestError) => setError(errorMessage(requestError)));
+  }, [project.latexmkrc]);
+  useEffect(() => {
+    if (settingsTab !== "latexAi" || !canManageLatexAi) return;
+    const controller = new AbortController();
+    void api<{ provider: "responses" | "codex"; configured: boolean; baseUrl: string; model: string; timeoutSeconds: number; codexCommand: string; apiKeyConfigured: boolean }>("/api/admin/latex-ai/config", { signal: controller.signal })
+      .then((result) => {
+        setLatexAiProvider(result.provider);
+        setLatexAiBaseUrl(result.baseUrl);
+        setLatexAiModel(result.model);
+        setLatexAiTimeout(result.timeoutSeconds);
+        setLatexAiCodexCommand(result.codexCommand || "codex");
+        setLatexAiConfigured(result.configured);
+        setLatexAiApiKeyConfigured(result.apiKeyConfigured);
+        setLatexAiApiKey("");
+        setLatexAiNotice("");
+      })
+      .catch((requestError) => {
+        if (requestError instanceof Error && requestError.name === "AbortError") return;
+        setError(errorMessage(requestError));
+      });
+    return () => controller.abort();
+  }, [settingsTab, canManageLatexAi]);
+  useEffect(() => {
+    if (settingsTab !== "compiler") return;
+    const controller = new AbortController();
+    setMainFileOptions(null);
+    void api<{ mainFiles: string[] }>(`/api/projects/${projectId}/main-files`, { signal: controller.signal })
+      .then((result) => setMainFileOptions(result.mainFiles))
+      .catch((requestError) => {
+        if (requestError instanceof Error && requestError.name === "AbortError") return;
+        setError(errorMessage(requestError));
+      });
+    return () => controller.abort();
+  }, [projectId, files, settingsTab]);
+  const displayedMainFileOptions = mainFileOptions ?? [project.mainFile];
+  const invalidCurrentMainFile = mainFileOptions !== null && !mainFileOptions.includes(mainFile);
+  const saveCompilerSettings = async () => {
+    try {
+      const latexmkrc = rcText.trim() && site.allowProjectLatexmkrc !== false ? ".latexmkrc" : null;
+      if (latexmkrc) await api(`/api/projects/${projectId}/file`, { method: "PUT", body: JSON.stringify({ path: latexmkrc, content: rcText }) });
+      const result = await api<{ project: Project }>(`/api/projects/${projectId}`, {
+        method: "PATCH", body: JSON.stringify({ name, mainFile, engine, latexmkrc })
+      });
+      onProject(result.project);
+    } catch (requestError) { setError(errorMessage(requestError)); }
+  };
+  const saveAppearanceSettings = () => onEditorPreferences(appearancePreferences);
+  const saveLatexAiSettings = async () => {
+    if (!canManageLatexAi || latexAiBusy) return;
+    setLatexAiBusy(true);
+    setLatexAiNotice("");
+    try {
+      const result = await api<{ provider: "responses" | "codex"; configured: boolean; baseUrl: string; model: string; timeoutSeconds: number; codexCommand: string; apiKeyConfigured: boolean }>("/api/admin/latex-ai/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          provider: latexAiProvider,
+          baseUrl: latexAiBaseUrl,
+          model: latexAiModel,
+          timeoutSeconds: latexAiTimeout,
+          codexCommand: latexAiCodexCommand,
+          ...(latexAiApiKey.trim() ? { apiKey: latexAiApiKey.trim() } : {})
+        })
+      });
+      setLatexAiConfigured(result.configured);
+      setLatexAiProvider(result.provider);
+      setLatexAiApiKeyConfigured(result.apiKeyConfigured);
+      setLatexAiApiKey("");
+      setLatexAiNotice(t("projectSettings.latexAiSaved"));
+    } catch (requestError) {
+      setError(errorMessage(requestError));
+    } finally {
+      setLatexAiBusy(false);
+    }
+  };
+  const saveCurrentSettings = () => {
+    if (settingsTab === "appearance") return saveAppearanceSettings();
+    if (settingsTab === "compiler") { if (canManage) void saveCompilerSettings(); return; }
+    void saveLatexAiSettings();
+  };
+  const headerSaveLabel = settingsTab === "appearance" ? t("projectSettings.saveAppearance") : settingsTab === "compiler" ? t("projectSettings.saveCompiler") : t("projectSettings.saveLatexAi");
+  const canSaveCurrentTab = settingsTab === "appearance" || (settingsTab === "compiler" ? canManage : canManageLatexAi);
+  const addDictionaryWord = async () => {
+    const word = dictionaryValue.trim();
+    if (!word) return;
+    try {
+      const result = await api<{ words: string[] }>(`/api/projects/${projectId}/dictionary`, {
+        method: "POST", body: JSON.stringify({ word })
+      });
+      onDictionaryChange(result.words);
+      setDictionaryValue("");
+      setDictionaryError("");
+    } catch (requestError) { setDictionaryError(errorMessage(requestError)); }
+  };
+  const removeDictionaryWord = async (word: string) => {
+    try {
+      const result = await api<{ words: string[] }>(`/api/projects/${projectId}/dictionary/${encodeURIComponent(word)}`, { method: "DELETE" });
+      onDictionaryChange(result.words);
+      setDictionaryError("");
+    } catch (requestError) { setDictionaryError(errorMessage(requestError)); }
+  };
+  return <><div className="drawer-title settings-drawer-title"><strong>{t("editor.projectSettings")}</strong><div className="drawer-title-actions">{canSaveCurrentTab && <button type="button" className="drawer-settings-save" onClick={saveCurrentSettings}><Save size={14} /><span>{headerSaveLabel}</span></button>}<button type="button" aria-label={t("common.close")} onClick={onClose}><X size={17} /></button></div></div><div className="settings padded">
+    {error && <p className="error">{error}</p>}
+    <div className="settings-tabs" role="tablist" aria-label={t("common.settings")}>
+      <button id="settings-tab-appearance" type="button" role="tab" aria-selected={settingsTab === "appearance"} aria-controls="settings-panel-appearance" className={`settings-tab${settingsTab === "appearance" ? " active" : ""}`} onClick={() => setSettingsTab("appearance")}>
+        <Type size={15} />{t("projectSettings.editorTab")}
+      </button>
+      <button id="settings-tab-compiler" type="button" role="tab" aria-selected={settingsTab === "compiler"} aria-controls="settings-panel-compiler" className={`settings-tab${settingsTab === "compiler" ? " active" : ""}`} onClick={() => setSettingsTab("compiler")}>
+        <Settings size={15} />{t("projectSettings.compilerTab")}
+      </button>
+      {canManageLatexAi && <button id="settings-tab-latex-ai" type="button" role="tab" aria-selected={settingsTab === "latexAi"} aria-controls="settings-panel-latex-ai" className={`settings-tab${settingsTab === "latexAi" ? " active" : ""}`} onClick={() => setSettingsTab("latexAi")}>
+        <Sparkles size={15} />{t("projectSettings.latexAiTab")}
+      </button>}
+    </div>
+    {settingsTab === "appearance" ? <section id="settings-panel-appearance" role="tabpanel" aria-labelledby="settings-tab-appearance">
+      <div className="settings-section-title"><Type size={15} /><strong>{t("projectSettings.editorAppearance")}</strong></div>
+      <p className="settings-description appearance-description">{t("projectSettings.editorAppearanceDescription")}</p>
+      <label>{t("projectSettings.fontFamily")}<select value={appearancePreferences.font} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, font: event.target.value as EditorPreferences["font"] })}>{editorFonts.map((font) => <option value={font.id} key={font.id}>{t(font.labelKey)}</option>)}</select></label>
+      <label>{t("projectSettings.chineseFont")}<select value={appearancePreferences.chineseFont} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, chineseFont: event.target.value as EditorPreferences["chineseFont"] })}>{editorChineseFonts.map((font) => <option value={font.id} key={font.id}>{t(font.labelKey)}</option>)}</select></label>
+      <label>{t("projectSettings.fontSize")}<select value={appearancePreferences.fontSize} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, fontSize: Number(event.target.value) })}>{[12, 13, 14, 15, 16, 18, 20].map((size) => <option value={size} key={size}>{size} px</option>)}</select></label>
+      <label>{t("projectSettings.lineHeight")}<select value={appearancePreferences.lineHeight} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, lineHeight: Number(event.target.value) })}><option value={1.45}>{t("projectSettings.lineHeightCompact")}</option><option value={1.65}>{t("projectSettings.lineHeightNormal")}</option><option value={1.85}>{t("projectSettings.lineHeightRelaxed")}</option></select></label>
+      <label className="editor-checkbox"><input type="checkbox" checked={appearancePreferences.lineWrapping} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, lineWrapping: event.target.checked })} /><WrapText size={15} /><span>{t("projectSettings.lineWrapping")}</span></label>
+      <div className="editor-preference">
+        <label className="editor-checkbox"><input type="checkbox" checked={appearancePreferences.mathPreviewOnHover} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, mathPreviewOnHover: event.target.checked })} /><Sigma size={15} /><span>{t("projectSettings.mathPreviewOnHover")}</span></label>
+        <p className="field-hint">{t("projectSettings.mathPreviewOnHoverDescription")}</p>
+      </div>
+      <div className="editor-preference translation-preferences">
+        <label className="editor-checkbox"><input type="checkbox" checked={appearancePreferences.selectionPopoverEnabled} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, selectionPopoverEnabled: event.target.checked })} /><Languages size={15} /><span>{t("projectSettings.selectionPopoverEnabled")}</span></label>
+        <p className="field-hint">{t("projectSettings.selectionPopoverEnabledDescription")}</p>
+        <label className="editor-checkbox"><input type="checkbox" checked={appearancePreferences.autoTranslateSelection} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, autoTranslateSelection: event.target.checked })} /><Languages size={15} /><span>{t("projectSettings.autoTranslateSelection")}</span></label>
+        <p className="field-hint">{t("projectSettings.autoTranslateSelectionDescription")}</p>
+        <label>{t("projectSettings.translationTarget")}<select value={appearancePreferences.translationTarget} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, translationTarget: event.target.value as EditorPreferences["translationTarget"] })}><option value="zh">{t("projectSettings.translationChinese")}</option><option value="en">{t("projectSettings.translationEnglish")}</option></select></label>
+        <label>{t("projectSettings.translationMode")}<select value={appearancePreferences.translationMode} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, translationMode: event.target.value as EditorPreferences["translationMode"] })}><option value="ai">{t("projectSettings.translationModeAi")}</option><option value="custom">{t("projectSettings.translationModeCustom")}</option><option value="openai">{t("projectSettings.translationModeOpenAi")}</option></select></label>
+        {appearancePreferences.translationMode !== "ai" && <>
+          <label>{t("projectSettings.translationEndpoint")}<input value={appearancePreferences.translationEndpoint} placeholder={appearancePreferences.translationMode === "openai" ? "https://api.openai.com/v1/chat/completions" : "https://translator.example/translate"} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, translationEndpoint: event.target.value })} /></label>
+          {appearancePreferences.translationMode === "openai" && <label>{t("projectSettings.translationModel")}<input value={appearancePreferences.translationModel} placeholder="gpt-4o-mini" onChange={(event) => setAppearancePreferences({ ...appearancePreferences, translationModel: event.target.value })} /></label>}
+          <label>{t("projectSettings.translationApiKey")}<input type="password" autoComplete="off" value={appearancePreferences.translationApiKey} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, translationApiKey: event.target.value })} /></label>
+          <p className="field-hint">{t(appearancePreferences.translationMode === "openai" ? "projectSettings.translationOpenAiDescription" : "projectSettings.translationEndpointDescription")}</p>
+        </>}
+      </div>
+      <div className="editor-preference">
+        <label className="editor-checkbox"><input type="checkbox" checked={appearancePreferences.aiCompletionEnabled} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, aiCompletionEnabled: event.target.checked })} /><Sparkles size={15} /><span>{t("projectSettings.aiCompletionEnabled")}</span></label>
+        <p className="field-hint">{t("projectSettings.aiCompletionEnabledDescription")}</p>
+      </div>
+      <div className="editor-preference">
+        <label className="editor-checkbox"><input type="checkbox" checked={appearancePreferences.spellCheck} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, spellCheck: event.target.checked })} /><span>{t("projectSettings.spellCheck")}</span></label>
+        <p className="field-hint">{t("projectSettings.writingCheckDescription")} <a href="https://writewithharper.com/docs/integrations/language-server" target="_blank" rel="noreferrer">Harper</a></p>
+      </div>
+      <div className="editor-preference">
+        <label className="editor-checkbox"><input type="checkbox" checked={appearancePreferences.vimMode} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, vimMode: event.target.checked })} /><span>{t("projectSettings.vimMode")}</span></label>
+        <p className="field-hint">{t("projectSettings.vimModeDescription")} <a href="https://replit-codemirror-vim.mintlify.app/" target="_blank" rel="noreferrer">{t("projectSettings.vimHelp")}</a></p>
+      </div>
+      <div className="editor-preference">
+        <label className="editor-checkbox"><input type="checkbox" checked={appearancePreferences.openFilesInTabs} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, openFilesInTabs: event.target.checked })} /><PanelsTopLeft size={15} /><span>{t("projectSettings.openFilesInTabs")}</span></label>
+        <p className="field-hint">{t("projectSettings.openFilesInTabsDescription")}</p>
+      </div>
+      <div className="editor-preference">
+        <label className="editor-checkbox"><input type="checkbox" disabled={!canEdit} checked={appearancePreferences.formatOnCompile} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, formatOnCompile: event.target.checked })} /><AlignLeft size={15} /><span>{t("projectSettings.formatOnCompile")}</span></label>
+        <p className="field-hint">{t(canEdit ? "projectSettings.formatOnCompileDescription" : "projectSettings.formatRequiresWrite")} {t("projectSettings.formatterDescription")} <a href="https://www.npmjs.com/package/tex-fmt" target="_blank" rel="noreferrer">{t("projectSettings.formatterInstall")}</a> · <a href="https://github.com/FlamingTempura/bibtex-tidy" target="_blank" rel="noreferrer">{t("projectSettings.bibtexTidyInstall")}</a></p>
+      </div>
+      <div className="editor-preference">
+        <label className="tex-fmt-options-field"><span className="tex-fmt-options-heading"><span>{t("projectSettings.texFmtOptions")}</span><BrowserToolStatus compact name="tex-fmt" state={texFmtStatus} label={t(`projectSettings.toolStatus.${texFmtStatus.status}`)} reloadLabel={t("projectSettings.reloadTool")} onReload={reloadTexFmtRuntime} /></span><textarea className="tex-fmt-options-editor" rows={6} maxLength={16 * 1024} spellCheck={false} value={appearancePreferences.texFmtConfig} placeholder={t("projectSettings.texFmtOptionsPlaceholder")} onChange={(event) => setAppearancePreferences({ ...appearancePreferences, texFmtConfig: event.target.value })} /></label>
+        <p className="field-hint">{t("projectSettings.texFmtOptionsDescription")}</p>
+      </div>
+      {spellCheckCount !== null && <div className={`spell-check-result${spellCheckCount ? " has-issues" : ""}`} role="status" aria-live="polite"><SpellCheck2 size={14} /><span>{spellCheckCount ? t("projectSettings.writingIssues", { count: spellCheckCount, uniqueCount: spellCheckUniqueCount ?? 0 }) : t("projectSettings.noWritingIssues")}</span>{spellCheckCount > 0 && <span className="spell-check-controls"><button type="button" title={t("projectSettings.spellCheckFirst")} aria-label={t("projectSettings.spellCheckFirst")} disabled={spellCheckIndex <= 0} onClick={() => onSpellCheckNavigate(0)}><ChevronsLeft size={14} /></button><button type="button" title={t("projectSettings.spellCheckPrevious")} aria-label={t("projectSettings.spellCheckPrevious")} disabled={spellCheckIndex <= 0} onClick={() => onSpellCheckNavigate(spellCheckIndex - 1)}><ChevronLeft size={14} /></button><span className="spell-check-position">{t("projectSettings.spellCheckPosition", { current: Math.min(spellCheckIndex + 1, spellCheckCount), total: spellCheckCount })}</span><button type="button" title={t("projectSettings.spellCheckNext")} aria-label={t("projectSettings.spellCheckNext")} disabled={spellCheckIndex >= spellCheckCount - 1} onClick={() => onSpellCheckNavigate(spellCheckIndex + 1)}><ChevronRight size={14} /></button><button type="button" title={t("projectSettings.spellCheckLast")} aria-label={t("projectSettings.spellCheckLast")} disabled={spellCheckIndex >= spellCheckCount - 1} onClick={() => onSpellCheckNavigate(spellCheckCount - 1)}><ChevronsRight size={14} /></button></span>}</div>}
+      <div className="settings-section-title"><BookOpen size={15} /><strong>{t("projectSettings.dictionary")}</strong></div>
+      <p className="settings-description">{t("projectSettings.dictionaryDescription")}</p>
+      {dictionaryError && <p className="error dictionary-error">{dictionaryError}</p>}
+      {canManageDictionary && <div className="dictionary-add"><input value={dictionaryValue} placeholder={t("projectSettings.dictionaryPlaceholder")} onChange={(event) => setDictionaryValue(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void addDictionaryWord(); } }} /><button type="button" disabled={!dictionaryValue.trim()} onClick={() => void addDictionaryWord()}>{t("projectSettings.addWord")}</button></div>}
+      <div className="dictionary-words">{dictionaryWords.map((word) => <span className="dictionary-word" key={word}><code>{word}</code>{canManageDictionary && <button type="button" title={t("common.delete")} aria-label={`${t("common.delete")} ${word}`} onClick={() => void removeDictionaryWord(word)}><X size={13} /></button>}</span>)}{dictionaryWords.length === 0 && <span className="dictionary-empty">{t("projectSettings.dictionaryEmpty")}</span>}</div>
+      <div className="settings-actions"><button className="settings-save" onClick={saveAppearanceSettings}><Save size={15} />{t("projectSettings.saveAppearance")}</button></div>
+    </section> : settingsTab === "compiler" ? <section id="settings-panel-compiler" role="tabpanel" aria-labelledby="settings-tab-compiler">
+      <div className="settings-section-title"><Settings size={15} /><strong>{t("projectSettings.compilerTab")}</strong></div>
+      <p className="settings-description compiler-description">{t("projectSettings.compilerDescription")}</p>
+      <label>{t("projects.name")}<input disabled={!canManage} value={name} onChange={(event) => setName(event.target.value)} /></label>
+      <label>{t("projectSettings.mainFile")}<select disabled={!canManage || mainFileOptions === null || mainFileOptions.length === 0} value={mainFile} onChange={(event) => setMainFile(event.target.value)}>{invalidCurrentMainFile && <option value={mainFile} disabled>{t("projectSettings.invalidMainFileOption", { path: mainFile })}</option>}{displayedMainFileOptions.map((filePath) => <option value={filePath} key={filePath}>{filePath}</option>)}</select></label>
+      <label>{t("projectSettings.engine")}<select disabled={!canManage} value={engine} onChange={(event) => setEngine(event.target.value as Project["engine"])}>{(site.allowedEngines ?? ["pdflatex", "xelatex", "lualatex"]).map((item) => <option key={item}>{item}</option>)}</select></label>
+      <label>{t("projectSettings.latexmkrc")}<textarea className="latexmkrc-editor" rows={10} spellCheck={false} disabled={!canManage || site.allowProjectLatexmkrc === false} value={rcText} placeholder={t("projectSettings.latexmkrcPlaceholder")} onChange={(event) => setRcText(event.target.value)} /></label>
+      <div className="settings-actions">{canManage && <button className="settings-save" onClick={() => void saveCompilerSettings()}><Save size={15} />{t("projectSettings.saveCompiler")}</button>}</div>
+    </section> : <section id="settings-panel-latex-ai" role="tabpanel" aria-labelledby="settings-tab-latex-ai">
+      <div className="settings-section-title"><Sparkles size={15} /><strong>{t("projectSettings.latexAiTitle")}</strong></div>
+      <p className="settings-description">{t("projectSettings.latexAiDescription")}</p>
+      {latexAiNotice && <p className="success settings-notice">{latexAiNotice}</p>}
+      <div className={`settings-status-badge${latexAiConfigured ? " configured" : ""}`}>{latexAiConfigured ? t("projectSettings.latexAiConfigured") : t("projectSettings.latexAiNotConfigured")}</div>
+      <label>{t("projectSettings.latexAiProvider")}<select value={latexAiProvider} onChange={(event) => setLatexAiProvider(event.target.value as "responses" | "codex")} disabled={latexAiBusy}><option value="responses">{t("projectSettings.latexAiProviderResponses")}</option><option value="codex">{t("projectSettings.latexAiProviderCodex")}</option></select></label>
+      {latexAiProvider === "codex" ? <>
+        <label>{t("projectSettings.latexAiCodexCommand")}<input value={latexAiCodexCommand} placeholder="codex" onChange={(event) => setLatexAiCodexCommand(event.target.value)} disabled={latexAiBusy} /></label>
+        <p className="field-hint">{t("projectSettings.latexAiCodexDescription")}</p>
+      </> : <>
+        <label>{t("projectSettings.latexAiBaseUrl")}<input value={latexAiBaseUrl} placeholder="https://provider.example/v1" onChange={(event) => setLatexAiBaseUrl(event.target.value)} disabled={latexAiBusy} /></label>
+        <label>{t("projectSettings.latexAiModel")}<input value={latexAiModel} placeholder="model-name" onChange={(event) => setLatexAiModel(event.target.value)} disabled={latexAiBusy} /></label>
+        <label>{t("projectSettings.latexAiApiKey")}<input type="password" autoComplete="new-password" value={latexAiApiKey} placeholder={latexAiApiKeyConfigured ? t("projectSettings.latexAiKeyConfigured") : t("projectSettings.latexAiKeyPlaceholder")} onChange={(event) => setLatexAiApiKey(event.target.value)} disabled={latexAiBusy} /></label>
+        <p className="field-hint">{t("projectSettings.latexAiKeyHint")}</p>
+      </>}
+      <label>{t("projectSettings.latexAiTimeout")}<input type="number" min={1} max={3600} value={latexAiTimeout} onChange={(event) => setLatexAiTimeout(Number(event.target.value))} disabled={latexAiBusy} /></label>
+      <div className="settings-actions"><button className="settings-save" disabled={latexAiBusy} onClick={() => void saveLatexAiSettings()}>{latexAiBusy && <LoaderCircle className="spin" size={15} />}<Save size={15} />{t("projectSettings.saveLatexAi")}</button></div>
+    </section>}
+  </div></>;
+}
